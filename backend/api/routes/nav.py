@@ -5,6 +5,7 @@
 """
 
 import asyncio
+import threading
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -57,6 +58,7 @@ from .nav_pcd_routes import (
 router = APIRouter(prefix="/api/v1/nav", tags=["nav"])
 router.include_router(pcd_router)
 _sensor_session_lock = asyncio.Lock()
+_localization_pose_lock = threading.Lock()
 _go_to_waypoint_lock = asyncio.Lock()
 _go_to_waypoint_latest_generation = 0
 _go_to_waypoint_inflight: dict[int, tuple[str, str]] = {}
@@ -452,29 +454,44 @@ async def nav_set_localization_pose(
     if bridge is None:
         raise HTTPException(status_code=503, detail="ROS2 导航桥未初始化")
 
+    def save_and_publish_pose():
+        with _localization_pose_lock:
+            reset_localization_tracking("已发送重定位请求，等待 TF 恢复")
+            pose = save_localization_pose(body.model_dump())
+            lidar_x, lidar_y, lidar_z = base_pose_to_lidar_initial_position(
+                x=pose["x"],
+                y=pose["y"],
+                z=pose["z"],
+                roll=pose["roll"],
+                pitch=pose["pitch"],
+                yaw=pose["yaw"],
+            )
+            from ...services_nav_diagnostics import diagnostics
+            from ...services_nav_localization import _restart_log_path
+            diagnostics.begin(_restart_log_path(), body.map_id)
+            initial_pose_result = bridge.publish_initial_pose(
+                x=lidar_x,
+                y=lidar_y,
+                z=lidar_z,
+                roll=pose["roll"],
+                pitch=pose["pitch"],
+                yaw=pose["yaw"],
+                frame_id=pose["frame_id"],
+            )
+            message = "[接收层] 已发布初始位姿，等待定位节点接收；实时进度见定位诊断"
+
+            update_localization_status(
+                {
+                    "status": "initializing",
+                    "frame_id": pose["frame_id"],
+                    "source": initial_pose_result["topic"],
+                    "message": message,
+                }
+            )
+            return pose
+
     try:
-        reset_localization_tracking("已发送重定位请求，等待 TF 恢复")
-        pose = save_localization_pose(body.model_dump())
-        lidar_x, lidar_y, lidar_z = base_pose_to_lidar_initial_position(
-            x=pose["x"],
-            y=pose["y"],
-            z=pose["z"],
-            roll=pose["roll"],
-            pitch=pose["pitch"],
-            yaw=pose["yaw"],
-        )
-        from ...services_nav_diagnostics import diagnostics
-        from ...services_nav_localization import _restart_log_path
-        diagnostics.begin(_restart_log_path(), body.map_id)
-        initial_pose_result = bridge.publish_initial_pose(
-            x=lidar_x,
-            y=lidar_y,
-            z=lidar_z,
-            roll=pose["roll"],
-            pitch=pose["pitch"],
-            yaw=pose["yaw"],
-            frame_id=pose["frame_id"],
-        )
+        pose = await asyncio.to_thread(save_and_publish_pose)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail=f"场景不存在或缺少 ground.pcd: {body.map_id}")
     except (PcdMapError, ValueError) as exc:
@@ -482,16 +499,6 @@ async def nav_set_localization_pose(
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
 
-    message = "[接收层] 已发布初始位姿，等待定位节点接收；实时进度见定位诊断"
-
-    update_localization_status(
-        {
-            "status": "initializing",
-            "frame_id": pose["frame_id"],
-            "source": initial_pose_result["topic"],
-            "message": message,
-        }
-    )
     await safe_write_audit_log(
         db,
         level="INFO",

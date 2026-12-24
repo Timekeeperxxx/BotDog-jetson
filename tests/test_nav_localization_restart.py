@@ -1315,11 +1315,13 @@ def test_global_planner_sampling_and_connection_scales_remain_consistent():
     assert publisher["ground_down_sample"] == 0.1
     assert 0 < publisher["ground_down_sample"] <= planner["hybrid_downsample_leaf_size"] <= planner["a_star_expanding_radius"]
     assert 0 < publisher["planground_down_sample"] <= planner["planground_downsample_leaf_size"] <= planner["planground_search_radius"]
-    assert 0 < planner["hybrid_max_ground_bridge_length"] <= publisher["planground_bridge_max_gap"] < 0.5
+    # Publisher gap repair and the planner's route-distance cost threshold are independent.
+    assert 0 < publisher["planground_bridge_max_gap"] < 0.5
+    assert planner["hybrid_max_ground_bridge_length"] > 0
 
 
 @pytest.mark.navigation_workspace
-def test_hybrid_astar_maps_cost_indices_and_validates_connected_reference_edges():
+def test_hybrid_astar_maps_cost_indices_and_validates_lazy_hybrid_edges():
     botdog_root = Path(__file__).resolve().parents[1]
     planner_source = navigation_workspace() / "src" / "nav_planner"
     astar = (planner_source / "src" / "a_star_on_pc.cpp").read_text(encoding="utf-8")
@@ -1330,15 +1332,14 @@ def test_hybrid_astar_maps_cost_indices_and_validates_connected_reference_edges(
     assert "getNodeWeight(perception_ground_index)" in astar
     assert "get_min_dGraphValue(current_expanding_index)" not in astar
     assert "if (start_neighbors.empty())" in hybrid
-    reference = hybrid.index("reference_path_available = planOnPlangroundOnly(")
-    validate_nodes = hybrid.index("bool reference_valid = std::all_of(", reference)
-    validate_edges = hybrid.index("if (reference_valid && edge_validator_)", validate_nodes)
-    validate_start = hybrid.index("if (reference_valid && reference_path.front() != hybrid_start_idx)", validate_edges)
-    accept = hybrid.index("path = std::move(reference_path)", validate_start)
-    assert reference < validate_nodes < validate_edges < validate_start < accept
-    assert "is_from_planground_[index]" in hybrid[validate_nodes:validate_edges]
-    assert "reference_valid = false;" in hybrid[validate_edges:validate_start]
-    assert "edge_validator_(" in hybrid[validate_start:accept]
+    reference = hybrid.index("planOnPlangroundOnly(start_pose, goal_pose, planground_path_length);")
+    candidates = hybrid.index("std::vector<unsigned int> candidate_path;", reference)
+    validate_edges = hybrid.index("edge_valid = edge_validator_(", candidates)
+    validate_turns = hybrid.index("if (candidate_valid && turn_validator_)", validate_edges)
+    accept = hybrid.index("path = std::move(candidate_path)", validate_turns)
+    assert reference < candidates < validate_edges < validate_turns < accept
+    assert "path = std::move(reference_path)" not in hybrid
+    assert "setIndexEdgeValidator(" in hybrid[reference:candidates]
 
 
 @pytest.mark.navigation_workspace
@@ -1423,3 +1424,38 @@ def test_ros_nav_bridge_does_not_install_process_signal_handlers(monkeypatch):
     assert init_calls == [
         {"args": None, "signal_handler_options": signal_options.NO},
     ]
+
+
+def test_set_pose_runs_disk_access_and_ros_publish_on_worker(monkeypatch, tmp_path):
+    from backend.services_nav_diagnostics import diagnostics
+
+    loop_thread = threading.get_ident()
+    worker_threads = []
+
+    def save(payload):
+        worker_threads.append(threading.get_ident())
+        return {
+            "x": payload["x"], "y": 2.0, "z": 3.0, "roll": 0.0,
+            "pitch": 0.0, "yaw": 0.0, "frame_id": "map",
+        }
+
+    def publish(**kwargs):
+        worker_threads.append(threading.get_ident())
+        assert kwargs["frame_id"] == "map"
+        return {"topic": "/initialpose"}
+
+    async def audit(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(services_nav_localization, "save_localization_pose", save)
+    monkeypatch.setattr(services_nav_localization, "_restart_log_path", lambda: tmp_path / "nav.log")
+    monkeypatch.setattr(diagnostics, "begin", lambda *args: None)
+    monkeypatch.setattr(nav_routes, "get_ros_nav_bridge",
+                        lambda: types.SimpleNamespace(publish_initial_pose=publish))
+    monkeypatch.setattr(nav_routes, "safe_write_audit_log", audit)
+    body = types.SimpleNamespace(map_id="scene", model_dump=lambda: {"x": 1.0})
+    user = types.SimpleNamespace(username="operator", role="operator")
+    pose = asyncio.run(nav_routes.nav_set_localization_pose(body, user, db=None))
+    assert pose["x"] == 1.0
+    assert len(worker_threads) == 2
+    assert worker_threads[0] == worker_threads[1] != loop_thread

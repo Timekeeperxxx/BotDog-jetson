@@ -18,6 +18,35 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(d.snapshot(ready=True)['phase'], 'ready')
         self.assertTrue(any(e['phase'] == 'match_failed' for e in d.events))
 
+    def test_repeated_initial_pose_does_not_erase_match_progress(self):
+        with tempfile.TemporaryDirectory() as root:
+            d = LocalizationDiagnostics()
+            d.begin(Path(root) / 'nav.log', 'scene')
+            for line, phase in (
+                ('GET Initial guess from /initialpose', 'data'),
+                ('INIT start...', 'matching'),
+                ('Initialization NDT start', 'ndt'),
+                ('Initialization ICP start', 'icp'),
+                ('Global ICP Converged Succeed! FitnessScore: 0.1', 'tf'),
+            ):
+                d.consume(line)
+                previous = list(d.events)
+                d.consume('GET Initial guess from /initialpose')
+                self.assertEqual(d.phase, phase)
+                self.assertEqual(d.events, previous)
+            self.assertEqual(d.match, 'matched')
+            self.assertEqual(d.events[0]['phase'], 'receiving')
+            d.consume('Waiting for initial pose from topic')
+            d.consume('GET Initial guess from /initialpose')
+            self.assertEqual(d.phase, 'data')
+            self.assertIsNone(d.match)
+
+    def test_early_static_map_preparation_cannot_replace_awaiting_pose(self):
+        d = LocalizationDiagnostics()
+        d.consume('Waiting for initial pose from topic')
+        d.consume('Published static graph with 0 markers (nodes=0)')
+        self.assertEqual(d.phase, 'awaiting_pose')
+
     def test_alias_fallback_cannot_be_overwritten_by_ready(self):
         d = LocalizationDiagnostics()
         d.consume('Global ICP result rejected as an alias match. correction_xyz=3 4 0.8 rotation=1.2 rad; keep the supplied initial pose.')

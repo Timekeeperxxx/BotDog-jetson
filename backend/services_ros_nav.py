@@ -57,8 +57,8 @@ nav_logger = get_logger("ROS导航")
 tf_logger = get_logger("ROS TF")
 GLOBAL_PATH_BROADCAST_MIN_INTERVAL_S = 1.0
 EXECUTION_PATH_BROADCAST_MIN_INTERVAL_S = 0.15
-INITIAL_POSE_PUBLISH_COUNT = 20
-INITIAL_POSE_PUBLISH_INTERVAL_S = 0.2
+INITIAL_POSE_PUBLISH_COUNT = 3
+INITIAL_POSE_PUBLISH_INTERVAL_S = 0.05
 INITIAL_POSE_SUBSCRIBER_WAIT_S = 5.0
 GOAL_PUBLISH_INTERVAL_S = 0.15
 GOAL_SUBSCRIBER_WAIT_S = 2.0
@@ -816,7 +816,9 @@ class RosNavBridge(RosNavCloudBridgeMixin, RosNavLifecycleMixin):
 
         from geometry_msgs.msg import PoseWithCovarianceStamped
 
-        subscriber_status = self.wait_for_initial_pose_subscribers(INITIAL_POSE_SUBSCRIBER_WAIT_S)
+        subscriber_status = self.wait_for_initial_pose_subscribers(
+            INITIAL_POSE_SUBSCRIBER_WAIT_S, require_match=True
+        )
         if not subscriber_status["ready"]:
             raise RuntimeError(subscriber_status["message"])
 
@@ -872,12 +874,15 @@ class RosNavBridge(RosNavCloudBridgeMixin, RosNavLifecycleMixin):
             settings.ROS_NAV_INITIAL_POSE_TOPIC,
         )
 
-    def wait_for_initial_pose_subscribers(self, timeout_s: float = INITIAL_POSE_SUBSCRIBER_WAIT_S) -> dict[str, Any]:
+    def wait_for_initial_pose_subscribers(
+        self, timeout_s: float = INITIAL_POSE_SUBSCRIBER_WAIT_S, *, require_match: bool = False,
+    ) -> dict[str, Any]:
         return wait_for_initial_pose_subscriber_ready(
             topic=settings.ROS_NAV_INITIAL_POSE_TOPIC,
             timeout_s=timeout_s,
             subscription_counts=self.get_initial_pose_subscription_counts,
             backend_publisher_count=self.get_backend_initial_pose_publisher_count,
+            require_match=require_match,
         )
 
     def _setup_task_route_subscription(self) -> None:

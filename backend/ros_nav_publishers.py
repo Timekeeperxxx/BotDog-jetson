@@ -167,8 +167,15 @@ def publish_initial_pose_messages(
 ) -> int:
     quaternion = euler_to_quaternion(roll, pitch, yaw)
     actual_publish_count = 0
+    matched_subscribers = getattr(publisher, "get_subscription_count", None)
 
     for index in range(publish_count):
+        if index > 0:
+            if matched_subscribers is not None and matched_subscribers() == 0:
+                break
+            time.sleep(publish_interval_s)
+            if matched_subscribers is not None and matched_subscribers() == 0:
+                break
         msg = pose_msg_cls()
         msg.header.stamp = node.get_clock().now().to_msg()
         msg.header.frame_id = frame_id
@@ -184,9 +191,6 @@ def publish_initial_pose_messages(
         with lock:
             publisher.publish(msg)
         actual_publish_count += 1
-
-        if index < publish_count - 1:
-            time.sleep(publish_interval_s)
 
     return actual_publish_count
 
@@ -232,8 +236,10 @@ def wait_for_initial_pose_subscribers(
     timeout_s: float,
     subscription_counts: Callable[[], dict[str, int]],
     backend_publisher_count: Callable[[], int],
+    require_match: bool = False,
 ) -> dict[str, Any]:
-    deadline = time.time() + max(0.1, float(timeout_s))
+    count_key = "matched_count" if require_match else "subscriber_count"
+    deadline = time.monotonic() + max(0.1, float(timeout_s))
     last_counts = {
         "graph_count": 0,
         "matched_count": 0,
@@ -241,14 +247,14 @@ def wait_for_initial_pose_subscribers(
         "backend_publisher_count": 0,
     }
 
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         counts = subscription_counts()
         publisher_count = backend_publisher_count()
         last_counts = {
             **counts,
             "backend_publisher_count": publisher_count,
         }
-        if last_counts["subscriber_count"] > 0 and publisher_count > 0:
+        if last_counts[count_key] > 0 and publisher_count > 0:
             return {
                 "ready": True,
                 "topic": topic,
@@ -260,7 +266,7 @@ def wait_for_initial_pose_subscribers(
                     f"publisher={publisher_count}）"
                 ),
             }
-        time.sleep(0.2)
+        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
 
     if last_counts["backend_publisher_count"] <= 0:
         message = (
@@ -269,6 +275,8 @@ def wait_for_initial_pose_subscribers(
             f"graph={last_counts['graph_count']} matched={last_counts['matched_count']}），"
             "请检查后端 ROS 导航桥是否已恢复"
         )
+    elif require_match and last_counts["graph_count"] > 0:
+        message = f"{topic} 已发现订阅者，但尚未与后端发布器完成 DDS 匹配"
     else:
         message = (
             f"{topic} 暂无订阅者"

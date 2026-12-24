@@ -52,7 +52,10 @@ class LocalizationDiagnostics:
             self.reset()
             self.event("starting", "[启动层] 新一轮导航进程启动，等待雷达点云和 IMU")
         elif "GET Initial guess from" in line:
-            self.reset()
+            if self.phase in {"data", "matching", "ndt", "icp", "tf", "planning", "runtime", "fallback"}:
+                return
+            if self.phase != "receiving":
+                self.reset()
             self.event("data", "[接收层] 定位节点已收到初始位姿；等待 10 帧点云和至少 20 个 IMU 样本")
         elif "Waiting for initial pose from topic" in line:
             self.event("awaiting_pose", "[接收层] 雷达初始化数据已积累，等待在地图上标记位置和朝向")
@@ -85,9 +88,9 @@ class LocalizationDiagnostics:
             self.fallback = "[匹配层] 跳过地图匹配，直接使用手动位姿；定位精度尚未经匹配验证。"
             self.event("fallback", self.fallback, "error")
         elif "SCAN body pose TF ready:" in line:
-            self.event("planning", "[TF 层] map → base_footprint 已恢复；等待全局静态图和规划控制链就绪")
-        elif "Published static graph with" in line:
-            self.event("runtime", "[规划层] 全局静态图已发布，正在核对 TF、SCAN 控制和安全监控")
+            self.event("planning", "[TF 层] map → base_footprint 已恢复；正在核对全局地图和规划控制链")
+        elif "Published static graph with" in line and self.match == "matched":
+            self.event("runtime", "[规划层] 全局规划地图已就绪，正在核对 TF、SCAN 控制和安全监控")
         elif "[Navigation][错误]" in line or "process has died" in line:
             detail = line.split("[Navigation][错误]", 1)[-1].split(", cmd ", 1)[0].strip()
             self.event("process_error", "[进程/数据层] " + detail, "error")

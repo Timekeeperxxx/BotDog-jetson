@@ -9,6 +9,7 @@ import pytest
 from backend.ros_nav_publishers import (
     euler_to_quaternion,
     publish_goal_xyz_yaw,
+    publish_initial_pose_messages,
     wait_for_initial_pose_subscribers,
 )
 from backend.services_nav_state import (
@@ -45,6 +46,60 @@ def test_wait_for_initial_pose_subscribers_reports_ready():
     assert result["topic"] == "/initialpose"
     assert result["subscriber_count"] == 1
     assert result["backend_publisher_count"] == 1
+
+
+def test_initial_pose_publish_wait_requires_dds_match(monkeypatch):
+    waits = []
+    monkeypatch.setattr("backend.ros_nav_publishers.time.sleep", waits.append)
+    matched = iter([0, 1])
+
+    def counts():
+        return {"graph_count": 1, "matched_count": next(matched), "subscriber_count": 1}
+
+    result = wait_for_initial_pose_subscribers(
+        topic="/initialpose", timeout_s=0.3, subscription_counts=counts,
+        backend_publisher_count=lambda: 1, require_match=True,
+    )
+    assert result["ready"] is True
+    assert result["matched_count"] == 1
+    assert len(waits) == 1
+    assert waits[0] <= 0.05
+
+
+def test_initial_pose_publishes_immediately_and_stops_when_subscriber_leaves(monkeypatch):
+    published = []
+    pauses = []
+    matched = [1]
+
+    def sleep(interval):
+        assert len(published) == 1
+        pauses.append(interval)
+        matched[0] = 0
+
+    def pose():
+        return SimpleNamespace(
+            header=SimpleNamespace(),
+            pose=SimpleNamespace(pose=SimpleNamespace(
+                position=SimpleNamespace(), orientation=SimpleNamespace(),
+            )),
+        )
+
+    monkeypatch.setattr("backend.ros_nav_publishers.time.sleep", sleep)
+    node = SimpleNamespace(get_clock=lambda: SimpleNamespace(
+        now=lambda: SimpleNamespace(to_msg=lambda: "stamp"),
+    ))
+    publisher = SimpleNamespace(
+        get_subscription_count=lambda: matched[0], publish=published.append,
+    )
+    count = publish_initial_pose_messages(
+        node=node, publisher=publisher, lock=threading.RLock(), pose_msg_cls=pose,
+        x=1.0, y=2.0, z=3.0, roll=0.0, pitch=0.0, yaw=0.0,
+        frame_id="map", publish_count=3, publish_interval_s=0.05,
+    )
+    assert count == 1
+    assert pauses == [0.05]
+    assert published[0].header.frame_id == "map"
+    assert published[0].pose.pose.position.z == 3.0
 
 
 def test_task_start_rejects_missing_task_navigator(monkeypatch):
