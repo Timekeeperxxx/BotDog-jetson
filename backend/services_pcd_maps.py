@@ -193,7 +193,9 @@ def find_scene_pcd_files(scene_path: Path) -> dict[str, Path | None]:
     return {
         "wall": _preferred_scene_pcd(wall_candidates, "map.pcd", "wall/map.pcd", scene_path.name),
         "ground": _preferred_scene_pcd(ground_candidates, "ground.pcd", "ground.pcd", scene_path.name),
-        "footprint_fill": _latest_path(footprint_fill_candidates, "*footprint_fill.pcd", scene_path.name),
+        "footprint_fill": _preferred_scene_pcd(
+            footprint_fill_candidates, "footprint_fill.pcd", "*footprint_fill.pcd", scene_path.name
+        ),
     }
 
 
