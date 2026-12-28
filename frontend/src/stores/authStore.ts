@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react'
 import { getCurrentUser } from '../api/auth'
+import { checkBrowserClock } from '../api/browserClock'
 
 type AuthRole = 'viewer' | 'operator' | 'admin' | null
 
@@ -225,6 +226,8 @@ export async function bootstrapAuthState() {
     }
 
     try {
+      // Revalidate the stored session against the corrected board clock.
+      if (hasStoredToken && hasRole('operator')) await checkBrowserClock()
       const user = await getCurrentUser()
       writeState({
         accessToken: authState.accessToken,

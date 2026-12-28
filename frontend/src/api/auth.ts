@@ -1,5 +1,6 @@
 import { getApiUrl } from '../config/api'
 import { apiFetch } from './apiFetch'
+import { browserTimeHeaders, handleClockStatus } from './browserClock'
 
 export type LoginResult = {
   access_token: string
@@ -32,7 +33,7 @@ export type AuthStatusResult = {
 export async function login(username: string, password: string): Promise<LoginResult> {
   const response = await fetch(getApiUrl('/api/v1/auth/login'), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...browserTimeHeaders() },
     body: JSON.stringify({ username, password }),
   })
   const contentType = response.headers.get('content-type') || ''
@@ -44,6 +45,7 @@ export async function login(username: string, password: string): Promise<LoginRe
     }
     throw new Error(message)
   }
+  handleClockStatus(response.headers.get('X-BotDog-Clock-Status'))
   return response.json() as Promise<LoginResult>
 }
 

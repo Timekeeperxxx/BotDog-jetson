@@ -1,13 +1,16 @@
 """认证路由。"""
 
+import time
+
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from ...models import User
 from ...config import settings
+from ...browser_clock import check_browser_clock
 from ...auth.security import verify_password
-from ...auth.dependencies import BROWSER_SESSION_COOKIE, bearer_scheme, require_authenticated
+from ...auth.dependencies import BROWSER_SESSION_COOKIE, bearer_scheme, require_authenticated, require_operator
 from ...auth.schemas import (
     AuthStatusResponse,
     AuthUserInternal,
@@ -43,6 +46,7 @@ async def auth_login(
 ) -> LoginResponse:
     from datetime import datetime, timezone
 
+    received_ns = time.monotonic_ns()
     result = await db.execute(select(User).where(User.username == body.username))
     user = result.scalar_one_or_none()
 
@@ -76,6 +80,12 @@ async def auth_login(
         )
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="此账号已被禁用")
 
+    # Validate credentials first. Correct the clock before issuing a new session
+    # so a large forward step cannot expire the token we are about to return.
+    response.headers["X-BotDog-Clock-Status"] = await check_browser_clock(
+        request, user.role, received_ns
+    )
+
     # Update last_login_at
     user.last_login_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds") + "Z"
     await db.commit()
@@ -105,6 +115,16 @@ async def auth_login(
             must_change_password=user.must_change_password,
         ),
     )
+
+
+@router.post("/browser-clock")
+async def browser_clock(
+    request: Request,
+    response: Response,
+    user: AuthUserInternal = Depends(require_operator),
+) -> dict[str, str]:
+    response.headers["Cache-Control"] = "no-store"
+    return {"status": await check_browser_clock(request, user.role)}
 
 
 async def _load_auth_user(db: AsyncSession, user_id: int) -> AuthUserResponse | None:

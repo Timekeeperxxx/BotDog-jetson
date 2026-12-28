@@ -461,21 +461,27 @@ def create_app() -> FastAPI:
 
         # SPA fallback：所有非 /api、/ws 的路径都返回 index.html
         # 注意：必须在 register_routes() 之后注册，避免覆盖 API 路由
+        def _serve_frontend_file(path: Path):
+            # Revalidate entry pages so a cached, older bundle cannot skip
+            # the clock check on first visit. Hashed assets stay cacheable.
+            headers = {"Cache-Control": "no-cache, must-revalidate"} if path.suffix == ".html" else None
+            return _FileResponse(str(path), headers=headers)
+
         @app.get("/{full_path:path}")
         async def serve_spa(full_path: str):
             if full_path.split("/", 1)[0] in {"api", "ws"} or "\x00" in full_path:
                 raise HTTPException(status_code=404, detail="Not Found")
             # 根目录直接返回 index.html
             if not full_path:
-                return _FileResponse(str(_frontend_dist / "index.html"))
+                return _serve_frontend_file(_frontend_dist / "index.html")
             # 尝试精确匹配文件（favicon.ico 等根目录静态文件）
             _file = (_frontend_dist / full_path).resolve()
             if not _file.is_relative_to(_frontend_dist):
                 raise HTTPException(status_code=404, detail="Not Found")
             if _file.is_file():
-                return _FileResponse(str(_file))
+                return _serve_frontend_file(_file)
             # SPA fallback：React Router 路由
-            return _FileResponse(str(_frontend_dist / "index.html"))
+            return _serve_frontend_file(_frontend_dist / "index.html")
 
         app_logger.info("前端 SPA 已挂载：目录={}", _frontend_dist)
     else:
