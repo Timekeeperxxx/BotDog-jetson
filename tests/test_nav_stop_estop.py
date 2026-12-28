@@ -303,9 +303,10 @@ def test_restart_localization_clears_all_estop_layers_before_restart(monkeypatch
     monkeypatch.setattr(nav_routes, "_release_navigation_control", lambda: calls.append("release_navigation"))
     monkeypatch.setattr("backend.services_nav_task_runtime.clear_nav_task_runtime", lambda: calls.append("clear_task"))
     monkeypatch.setattr("backend.services_nav_state.reset_localization_tracking", lambda message: calls.append(("reset_tracking", message)))
+    monkeypatch.setattr("backend.services_nav_localization.load_current_scene", lambda strict: {"scene_id": "A"})
     monkeypatch.setattr(
         "backend.services_nav_localization.restart_navigation_localization",
-        lambda: calls.append("restart_navigation") or {"success": True, "pid": 4321, "message": "已重启"},
+        lambda scene: calls.append("restart_navigation") or {"success": True, "pid": 4321, "message": "已重启"},
     )
     monkeypatch.setattr(nav_routes, "safe_write_audit_log", fake_audit_log)
 

@@ -31,6 +31,9 @@ from ...schemas import (
 from .nav_auto_track_helpers import cancel_pending_auto_track_resume
 
 router = APIRouter()
+# Only serialize a scene change with the final handoff to ROS, never with
+# the readiness wait or a stop request.
+scene_publish_lock = asyncio.Lock()
 
 
 @router.get("/pcd-maps", response_model=PcdMapListResponse)
@@ -98,15 +101,16 @@ async def nav_select_pcd_scene(
             raise HTTPException(status_code=400, detail="场景缺少 map.pcd")
         if files["ground"] is None:
             raise HTTPException(status_code=400, detail="场景缺少 ground.pcd")
-        try:
-            previous_scene = load_current_scene(strict=False)
-        except (FileNotFoundError, ValueError):
-            previous_scene = {}
-        result = save_current_scene(scene_id)
-        if previous_scene.get("scene_id") != scene_id:
-            cancel_pending_auto_track_resume("nav_scene_select")
-            clear_nav_task_runtime()
-            reset_localization_tracking(f"已切换场景 {scene_id}，等待重新定位")
+        async with scene_publish_lock:
+            try:
+                previous_scene = load_current_scene(strict=False)
+            except (FileNotFoundError, ValueError):
+                previous_scene = {}
+            result = save_current_scene(scene_id)
+            if previous_scene.get("scene_id") != scene_id:
+                cancel_pending_auto_track_resume("nav_scene_select")
+                clear_nav_task_runtime()
+                reset_localization_tracking(f"已切换场景 {scene_id}，等待重新定位")
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except PcdMapError as exc:

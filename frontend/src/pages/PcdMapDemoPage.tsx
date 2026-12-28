@@ -122,7 +122,9 @@ export function PcdMapDemoPage() {
   const [goToConfirm, setGoToConfirm] = useState<NavWaypoint | null>(null)
   const { telemetry } = useBotDogWebSocket()
   const localizationRequestRef = useRef(0)
-  useEffect(() => () => { localizationRequestRef.current += 1 }, [])
+  const restartWaitingForScene = useRef(false)
+  const cancelLocalizationRequest = useCallback(() => { localizationRequestRef.current += 1 }, [])
+  useEffect(() => cancelLocalizationRequest, [cancelLocalizationRequest])
   const navWs = useNavWebSocket()
   const { robotPose, globalPath, taskRoute, executionPath, localizationStatus, navigationStatus, setInitialState } = navWs
   const {
@@ -226,7 +228,6 @@ export function PcdMapDemoPage() {
   const formatRestartHealth = formatRestartHealthLog
 
   const handleSceneChanging = useCallback(() => {
-    localizationRequestRef.current += 1
     setRelocationPrompt({ status: 'idle', message: '' })
     setOperationNotice(null)
     setAddMode(false)
@@ -251,6 +252,7 @@ export function PcdMapDemoPage() {
     scenes,
     root,
     selectedSceneId,
+    getConfirmedSceneId,
     selectedSceneReady,
     selectedSceneNavigable,
     selectedSceneMessage,
@@ -268,6 +270,7 @@ export function PcdMapDemoPage() {
     onWaypointsLoaded: setWaypoints,
     onFencesLoaded: setFences,
     onLog: addLog,
+    onSceneSelecting: cancelLocalizationRequest,
     onSceneChanging: handleSceneChanging,
   })
 
@@ -616,6 +619,7 @@ export function PcdMapDemoPage() {
   const handleSoftStop = useCallback(async () => {
     if (!canOperate) return
     if (softStopSending || localizationStopSending) return
+    if (restartWaitingForScene.current) cancelLocalizationRequest()
     setKeyboardControlEnabled(false)
     stopCommand()
     setSoftStopSending(true)
@@ -639,7 +643,7 @@ export function PcdMapDemoPage() {
     } finally {
       setSoftStopSending(false)
     }
-  }, [addLog, canOperate, localizationStopSending, setInitialState, softStopSending, stopCommand])
+  }, [addLog, cancelLocalizationRequest, canOperate, localizationStopSending, setInitialState, softStopSending, stopCommand])
 
   const handleStopNavigationLocalization = useCallback(async () => {
     if (!canOperate || softStopSending || localizationStopSending) return
@@ -650,6 +654,8 @@ export function PcdMapDemoPage() {
     )
     if (!confirmed) return
 
+    cancelLocalizationRequest()
+    setRelocationPrompt({ status: 'idle', message: '' })
     setLocalizationStopSending(true)
     try {
       const result = await stopNavigationLocalization()
@@ -681,29 +687,32 @@ export function PcdMapDemoPage() {
     } finally {
       setLocalizationStopSending(false)
     }
-  }, [addLog, canOperate, localizationStopSending, setInitialState, softStopSending, stopCommand])
+  }, [addLog, cancelLocalizationRequest, canOperate, localizationStopSending, setInitialState, softStopSending, stopCommand])
 
   const handleRestartNavigationLocalization = useCallback(async () => {
     if (!canOperate) return
     if (restartLocalizationSending) return
 
-    if (!selectedSceneId || !selectedSceneNavigable) {
-      addLog('当前场景缺少 ground.pcd，不能用于导航定位', 'error')
-      return
-    }
-
     const request = ++localizationRequestRef.current
-    setOperationNotice(null)
-    setAddMode(false)
-    setFenceMode(false)
-    setToolMode('none')
     setRestartLocalizationSending(true)
-    setRelocationPrompt({
-      status: 'restarting',
-      message: '正在重启导航定位进程',
-    })
+    restartWaitingForScene.current = true
     try {
-      const result = await restartNavigationLocalization()
+      const sceneId = await getConfirmedSceneId()
+      restartWaitingForScene.current = false
+      if (request !== localizationRequestRef.current) return
+      if (!sceneId || !scenes.find(scene => scene.id === sceneId)?.navigable) {
+        addLog('当前场景缺少 ground.pcd，不能用于导航定位', 'error')
+        return
+      }
+      setOperationNotice(null)
+      setAddMode(false)
+      setFenceMode(false)
+      setToolMode('none')
+      setRelocationPrompt({
+        status: 'restarting',
+        message: '正在重启导航定位进程',
+      })
+      const result = await restartNavigationLocalization(sceneId)
       if (request !== localizationRequestRef.current) return
       if (!result.success || !result.running || !result.startup_ready) {
         throw new Error(result.message || '导航定位关键进程未就绪')
@@ -736,9 +745,10 @@ export function PcdMapDemoPage() {
       })
       addLog(message, 'error')
     } finally {
+      restartWaitingForScene.current = false
       setRestartLocalizationSending(false)
     }
-  }, [addLog, canOperate, formatRestartHealth, restartLocalizationSending, selectedSceneId, selectedSceneNavigable])
+  }, [addLog, canOperate, formatRestartHealth, getConfirmedSceneId, restartLocalizationSending, scenes])
 
   const requestDeleteScene = useCallback((scene: PcdSceneItem) => {
     setSceneDeleteConfirm(scene)

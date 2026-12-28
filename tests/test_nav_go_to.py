@@ -10,6 +10,13 @@ from backend.api.routes import nav as nav_routes
 from backend.auth.schemas import AuthUserInternal
 
 
+def _mock_loaded_scene(monkeypatch, expected_scene):
+    def assert_scene(scene_id, *, allow_starting=False):
+        assert scene_id == expected_scene
+
+    monkeypatch.setattr("backend.services_nav_localization.assert_navigation_scene", assert_scene)
+
+
 def test_nav_go_to_waypoint_replaces_goal_without_nav_start(monkeypatch):
     waypoint = {
         "id": "wp_001",
@@ -27,6 +34,7 @@ def test_nav_go_to_waypoint_replaces_goal_without_nav_start(monkeypatch):
     task_start_calls: list[bool] = []
     cancelled_resume_reasons: list[str] = []
     request_thread_id = threading.get_ident()
+    _mock_loaded_scene(monkeypatch, waypoint["map_id"])
 
     class DummyBridge:
         def publish_navigation_task_start(self, enabled: bool = True) -> dict[str, object]:
@@ -139,8 +147,9 @@ def _install_concurrent_go_to_dependencies(
     async def fake_audit_log(*args, **kwargs):
         return None
 
-    monkeypatch.setattr(nav_routes, "_go_to_waypoint_lock", asyncio.Lock())
-    monkeypatch.setattr(nav_routes, "_go_to_waypoint_latest_generation", 0)
+    _mock_loaded_scene(monkeypatch, next(iter(waypoints))[0])
+    monkeypatch.setattr(nav_routes, "_navigation_start_lock", asyncio.Lock())
+    monkeypatch.setattr("backend.services_nav_state._navigation_generation", 0)
     monkeypatch.setattr(nav_routes, "_go_to_waypoint_inflight", {})
     monkeypatch.setattr(nav_routes, "get_ros_nav_bridge", lambda: bridge)
     monkeypatch.setattr(

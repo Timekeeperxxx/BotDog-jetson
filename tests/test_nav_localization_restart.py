@@ -1429,6 +1429,10 @@ def test_ros_nav_bridge_does_not_install_process_signal_handlers(monkeypatch):
 def test_set_pose_runs_disk_access_and_ros_publish_on_worker(monkeypatch, tmp_path):
     from backend.services_nav_diagnostics import diagnostics
 
+    monkeypatch.setattr(services_nav_localization.settings, "NAV_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr(services_nav_localization, "load_current_scene",
+                        lambda strict: {"scene_id": "scene", "scene_dir": str(tmp_path / "scene")})
+    _write_navigation_ready_marker(tmp_path, tmp_path / "scene")
     loop_thread = threading.get_ident()
     worker_threads = []
 

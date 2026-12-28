@@ -73,6 +73,8 @@ def test_nav_task_schema_accepts_auto_track_control_step():
 
 @pytest.mark.parametrize("options, expected_loop", [({}, False), ({"loop": True}, True)])
 def test_nav_execute_task_materializes_runtime_json(monkeypatch, tmp_path, options, expected_loop):
+    from backend.services_nav_localization import save_current_scene
+
     scene_root = tmp_path / "MAPS"
     task_root = tmp_path / "tasks"
     waypoint_root = tmp_path / "waypoints"
@@ -91,6 +93,8 @@ def test_nav_execute_task_materializes_runtime_json(monkeypatch, tmp_path, optio
     monkeypatch.setattr("backend.services_nav_waypoints.settings.NAV_WAYPOINT_STORE_DIR", str(waypoint_root))
     monkeypatch.setattr("backend.services_nav_localization.settings.NAV_RUNTIME_DIR", str(runtime_root))
     monkeypatch.setattr("backend.services_nav_task_runtime.settings.NAV_RUNTIME_DIR", str(runtime_root))
+    scene = save_current_scene(scene_id)
+    atomic_write_json(runtime_root / "navigation_ready.json", {**scene, "ready": True, "stage": "running"})
     monkeypatch.setattr(
         "backend.services_nav_localization.start_cmd_vel_script",
         lambda: {"success": True, "running": True, "pid": 1234},

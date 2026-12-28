@@ -51,6 +51,7 @@ export type UseNavScenesOptions = {
   onWaypointsLoaded: (waypoints: NavWaypoint[]) => void
   onFencesLoaded: (fences: NavFence[]) => void
   onLog: (message: string, level?: 'info' | 'error') => void
+  onSceneSelecting?: () => void
   onSceneChanging?: () => void
 }
 
@@ -59,6 +60,7 @@ export function useNavScenes({
   onWaypointsLoaded,
   onFencesLoaded,
   onLog,
+  onSceneSelecting,
   onSceneChanging,
 }: UseNavScenesOptions) {
   const [scenes, setScenes] = useState<PcdSceneItem[]>([])
@@ -76,7 +78,14 @@ export function useNavScenes({
   const selectionAbortRef = useRef<AbortController | null>(null)
   useEffect(() => () => selectionAbortRef.current?.abort(), [])
   const selectRequestRef = useRef(0)
+  const pendingSelection = useRef<ReturnType<typeof selectPcdScene> | null>(null)
   const noAvailableSceneLoggedRef = useRef(false)
+
+  // The selection is confirmed before the point cloud and waypoints finish loading.
+  const getConfirmedSceneId = useCallback(async () => {
+    const pending = pendingSelection.current
+    return pending ? (await pending).scene_id : selectedSceneId
+  }, [selectedSceneId])
 
   const selectedScene = useMemo(
     () => scenes.find((scene) => scene.id === selectedSceneId) ?? null,
@@ -169,6 +178,7 @@ export function useNavScenes({
 
   const selectScene = useCallback(async (sceneId: string): Promise<boolean> => {
     const requestId = ++selectRequestRef.current
+    onSceneSelecting?.()
     selectionAbortRef.current?.abort()
     const controller = new AbortController()
     selectionAbortRef.current = controller
@@ -178,9 +188,14 @@ export function useNavScenes({
     noAvailableSceneLoggedRef.current = false
 
     try {
-      const currentScene = await selectPcdScene(sceneId)
+      // Keep the server's map writes in click order, even for rapid A → B → A.
+      const previous = pendingSelection.current
+      const select = () => selectPcdScene(sceneId)
+      pendingSelection.current = previous ? previous.then(select, select) : select()
+      const currentScene = await pendingSelection.current
       if (requestId !== selectRequestRef.current) return false
 
+      pendingSelection.current = null
       selectionApplied = true
       setSelectedSceneId(currentScene.scene_id)
       setMetadata(null)
@@ -263,11 +278,12 @@ export function useNavScenes({
       return selectionApplied
     } finally {
       if (requestId === selectRequestRef.current) {
+        pendingSelection.current = null
         setLoading(false)
         setCloudPreparation('')
       }
     }
-  }, [onSceneChanging, onWaypointsLoaded, onFencesLoaded, onLog, setInitialState])
+  }, [onSceneSelecting, onSceneChanging, onWaypointsLoaded, onFencesLoaded, onLog, setInitialState])
 
   useEffect(() => {
     void refreshScenes()
@@ -317,6 +333,7 @@ export function useNavScenes({
     scenes,
     root,
     selectedSceneId,
+    getConfirmedSceneId,
     setSelectedSceneId,
     selectedScene,
     selectedSceneReady,

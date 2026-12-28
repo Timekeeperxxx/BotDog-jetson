@@ -516,7 +516,7 @@ export type LocalizationRestartResponse = {
 
 const RESTART_NAVIGATION_LOCALIZATION_TIMEOUT_MS = 10 * 60 * 1000
 
-export function restartNavigationLocalization(): Promise<LocalizationRestartResponse> {
+export function restartNavigationLocalization(sceneId: string): Promise<LocalizationRestartResponse> {
   const controller = new AbortController()
   const timeoutId = window.setTimeout(
     () => controller.abort(),
@@ -524,7 +524,7 @@ export function restartNavigationLocalization(): Promise<LocalizationRestartResp
   )
 
   return requestJson<LocalizationRestartResponse>(
-    getApiUrl('/api/v1/nav/localization/restart'),
+    getApiUrl(`/api/v1/nav/localization/restart?scene_id=${encodeURIComponent(sceneId)}`),
     {
       method: 'POST',
       signal: controller.signal,

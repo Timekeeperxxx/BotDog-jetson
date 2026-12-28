@@ -44,6 +44,7 @@ from .services_radar_health import check_livox_network_preflight
 nav_logger = get_logger("导航定位服务")
 _restart_proc: subprocess.Popen[str] | None = None
 _restart_lock = threading.Lock()
+_cmd_vel_process_lock = threading.Lock()
 INITIALPOSE_WAIT_LOG_MARKER = "Waiting for initial pose from topic"
 INITIALPOSE_FRAME_COUNT_PATTERN = re.compile(r"init_frame_count=(\d+)")
 RELOCATION_DIRECT_POSE_MARKER = "Using initial pose from topic directly, skipping NDT/ICP"
@@ -394,6 +395,24 @@ def _inspect_tf_health() -> tuple[bool | None, list[str], list[str]]:
         return None, warnings, errors
 
 
+def assert_navigation_scene(scene_id: str, *, allow_starting: bool = False) -> None:
+    """Bind a command to both the selected scene and the localization process."""
+    scene = load_current_scene(strict=False)
+    selected = scene["scene_id"]
+    if scene_id != selected:
+        raise RuntimeError(f"页面场景 {scene_id} 与当前场景 {selected} 不一致，请重新选择地图")
+
+    marker = read_json(_navigation_ready_path(), None)
+    if marker is None and allow_starting:
+        # The normal readiness wait handles a marker that has not appeared yet.
+        return
+    if not isinstance(marker, dict) or not marker.get("scene_dir") or marker.get("ready") is not True:
+        raise RuntimeError("定位进程尚未就绪，请先启动当前场景的导航定位")
+    running = Path(marker["scene_dir"])
+    if running != Path(scene["scene_dir"]) or running.name != scene_id:
+        raise RuntimeError(f"当前场景 {selected} 与定位场景 {running.name} 不一致，请在当前地图重启导航定位")
+
+
 def _inspect_navigation_ready_marker(scene: dict[str, Any]) -> tuple[bool, list[str]]:
     path = _navigation_ready_path()
     errors: list[str] = []
@@ -635,6 +654,11 @@ def wait_navigation_runtime_ready(timeout_s: float | None = None, poll_interval_
 
 
 def stop_cmd_vel_script() -> dict[str, Any]:
+    with _cmd_vel_process_lock:
+        return _stop_cmd_vel_script()
+
+
+def _stop_cmd_vel_script() -> dict[str, Any]:
     pid_file = _cmd_vel_pid_path()
     pids: list[int] = []
 
@@ -694,6 +718,11 @@ def stop_cmd_vel_script() -> dict[str, Any]:
 
 
 def start_cmd_vel_script() -> dict[str, Any]:
+    with _cmd_vel_process_lock:
+        return _start_cmd_vel_script()
+
+
+def _start_cmd_vel_script() -> dict[str, Any]:
     pid_file = _cmd_vel_pid_path()
     log_file = _runtime_dir() / "cmd_vel.log"
     ready_file = _runtime_dir() / "cmd_vel_sender.ready"
@@ -734,7 +763,7 @@ def start_cmd_vel_script() -> dict[str, Any]:
 
     stale_pids = _find_cmd_vel_pids()
     if stale_pids:
-        stop_cmd_vel_script()
+        _stop_cmd_vel_script()
 
     if not script_path.exists():
         raise RuntimeError(f"cmd_vel 启动脚本不存在: {script_path}")
@@ -896,7 +925,7 @@ def stop_navigation_processes() -> dict[str, Any]:
     }
 
 
-def restart_navigation_localization() -> dict[str, Any]:
+def restart_navigation_localization(scene: dict[str, Any] | None = None) -> dict[str, Any]:
     global _restart_proc
 
     script_path = _restart_script_path()
@@ -912,7 +941,8 @@ def restart_navigation_localization() -> dict[str, Any]:
         raise RuntimeError(message)
 
     with _restart_lock:
-        scene = load_current_scene(strict=False)
+        if scene is None:
+            scene = load_current_scene(strict=False)
         from .services_nav_diagnostics import diagnostics
         diagnostics.begin(_restart_log_path(), scene.get("scene_id"), "starting")
         log_offset = get_restart_log_offset()

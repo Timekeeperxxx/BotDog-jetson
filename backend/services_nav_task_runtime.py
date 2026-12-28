@@ -84,8 +84,8 @@ def _materialize_step(_scene_id: str, step: dict[str, Any]) -> dict[str, Any]:
     raise NavTaskError(f"不支持的任务步骤类型: {step_type or '<empty>'}")
 
 
-def materialize_nav_task_runtime(task_id: str, *, loop: bool = False) -> dict[str, Any]:
-    task = get_nav_task(task_id)
+def build_nav_task_runtime(task: dict[str, Any], *, loop: bool = False) -> dict[str, Any]:
+    """Resolve steps without replacing the task currently consumed by ROS."""
     scene_id = str(task.get("mapId") or task.get("sceneId") or "").strip()
     if not scene_id:
         raise NavTaskError("任务缺少 mapId/sceneId")
@@ -102,7 +102,7 @@ def materialize_nav_task_runtime(task_id: str, *, loop: bool = False) -> dict[st
     if not runtime_steps:
         raise NavTaskError("任务 steps 不能为空")
 
-    runtime = {
+    return {
         "task_id": str(task["id"]),
         "task_name": str(task["name"]),
         "loop": loop,
@@ -117,8 +117,14 @@ def materialize_nav_task_runtime(task_id: str, *, loop: bool = False) -> dict[st
         "source_waypoints": [item["id"] for item in list_waypoints(scene_id)["items"]],
     }
 
+
+def write_nav_task_runtime(runtime: dict[str, Any]) -> dict[str, Any]:
     atomic_write_json(_runtime_file(), runtime)
     return {
         "runtime_file": str(_runtime_file()),
         "runtime_task": runtime,
     }
+
+
+def materialize_nav_task_runtime(task_id: str, *, loop: bool = False) -> dict[str, Any]:
+    return write_nav_task_runtime(build_nav_task_runtime(get_nav_task(task_id), loop=loop))

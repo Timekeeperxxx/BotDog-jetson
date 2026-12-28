@@ -5,7 +5,7 @@
 """
 
 import asyncio
-import threading
+from contextlib import contextmanager
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -32,6 +32,7 @@ from ...schemas import (
     RosbagRecordingResponse,
 )
 from ...nav_bridge_state import get_ros_nav_bridge
+from ...services_nav_state import advance_navigation_generation, is_current_navigation_generation
 from .nav_auto_track_helpers import (
     apply_auto_track_workflow_control as _apply_auto_track_workflow_control,
     cancel_pending_auto_track_resume as _cancel_pending_auto_track_resume,
@@ -53,35 +54,58 @@ from .nav_pcd_routes import (
     nav_list_waypoints,
     nav_select_pcd_scene,
     router as pcd_router,
+    scene_publish_lock,
 )
 
 router = APIRouter(prefix="/api/v1/nav", tags=["nav"])
 router.include_router(pcd_router)
 _sensor_session_lock = asyncio.Lock()
-_localization_pose_lock = threading.Lock()
-_go_to_waypoint_lock = asyncio.Lock()
-_go_to_waypoint_latest_generation = 0
+_navigation_start_lock = asyncio.Lock()
+_last_stop_generation = 0
 _go_to_waypoint_inflight: dict[int, tuple[str, str]] = {}
 
 
-def _claim_latest_go_to_request(target: tuple[str, str]) -> int:
-    """Register a GoTo request; only the newest generation may publish."""
-    global _go_to_waypoint_latest_generation
-
-    _go_to_waypoint_latest_generation += 1
-    generation = _go_to_waypoint_latest_generation
-    _go_to_waypoint_inflight[generation] = target
-    return generation
+def _stop_pending_navigation() -> None:
+    global _last_stop_generation
+    _last_stop_generation = advance_navigation_generation()
 
 
-def _ensure_latest_go_to_request(generation: int, target: tuple[str, str]) -> None:
-    if generation == _go_to_waypoint_latest_generation:
-        return
-    map_id, waypoint_id = target
-    raise HTTPException(
-        status_code=409,
-        detail=f"导航目标已被更新的请求替换: map={map_id} waypoint={waypoint_id}",
+def _ensure_navigation_scene(scene_id: str, *, allow_starting: bool = False) -> None:
+    from ...services_nav_localization import assert_navigation_scene
+
+    try:
+        assert_navigation_scene(scene_id, allow_starting=allow_starting)
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+def _check_pending_navigation(generation: int, scene_id: str) -> None:
+    if not is_current_navigation_generation(generation):
+        raise HTTPException(status_code=409, detail="导航请求已被更新的请求替换、定位已重置或已停止")
+    _ensure_navigation_scene(scene_id)
+
+
+@contextmanager
+def _resume_for_launch(goal_bridge=None):
+    """Keep an existing soft stop if the new command is interrupted before handoff."""
+    from ...services_nav_localization_process import (
+        get_cmd_vel_estop_status, resume_navigation_soft_stop, set_cmd_vel_estop,
     )
+
+    resumed = resume_navigation_soft_stop()
+    try:
+        if resumed and goal_bridge is not None:
+            goal_bridge.arm_soft_stop_resume()
+        yield
+    except (HTTPException, RuntimeError, ValueError, OSError, asyncio.CancelledError):
+        if resumed and get_cmd_vel_estop_status()["reason"] == "nav_soft_stop_resume":
+            set_cmd_vel_estop(True, "nav_e_stop")
+            if goal_bridge is not None:
+                try:
+                    goal_bridge.publish_navigation_stop()
+                except RuntimeError:
+                    pass
+        raise
 
 
 class NavAutoTrackModeRequest(BaseModel):
@@ -206,13 +230,13 @@ def _ensure_localization_ready_for_navigation() -> None:
         raise HTTPException(status_code=409, detail=f"定位未就绪，禁止启动导航: {message}")
 
 
-def _ensure_navigation_runtime_ready() -> None:
+async def _ensure_navigation_runtime_ready() -> None:
     from ...services_nav_localization import wait_navigation_runtime_ready
 
     try:
-        wait_navigation_runtime_ready()
-    except RuntimeError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
+        await asyncio.to_thread(wait_navigation_runtime_ready)
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.get("/tasks", response_model=NavTaskListResponse)
@@ -263,7 +287,7 @@ async def nav_execute_task(
 ):
     from ...services_nav_state import update_navigation_status
     from ...services_nav_tasks import NavTaskError, get_nav_task
-    from ...services_nav_task_runtime import materialize_nav_task_runtime
+    from ...services_nav_task_runtime import build_nav_task_runtime, write_nav_task_runtime
     from ...services_nav_localization import start_cmd_vel_script, stop_cmd_vel_script
 
     bridge = get_ros_nav_bridge()
@@ -272,25 +296,35 @@ async def nav_execute_task(
 
     try:
         task = get_nav_task(task_id)
-        runtime_result = materialize_nav_task_runtime(task_id, loop=loop)
+        runtime_task = build_nav_task_runtime(task, loop=loop)
+        scene_id = runtime_task["scene_id"]
+        _ensure_navigation_scene(scene_id, allow_starting=True)
         _ensure_localization_ready_for_navigation()
-        _ensure_navigation_runtime_ready()
-        from ...services_nav_localization_process import resume_navigation_soft_stop
-        resume_navigation_soft_stop()
-        cmd_vel_result = start_cmd_vel_script()
-        auto_track_result = await _ensure_auto_track_enabled_for_navigation(task)
-        _request_navigation_control()
-        try:
-            nav_start_result = bridge.publish_navigation_start(True)
-            task_start_result = bridge.publish_navigation_task_start(True)
-        except RuntimeError:
-            try:
-                bridge.publish_navigation_start(False)
-            except RuntimeError:
-                pass
-            stop_cmd_vel_script()
-            _release_navigation_control()
-            raise
+        generation = advance_navigation_generation()
+        await _ensure_navigation_runtime_ready()
+        async with _navigation_start_lock:
+            _check_pending_navigation(generation, scene_id)
+            with _resume_for_launch():
+                cmd_vel_result = await asyncio.to_thread(start_cmd_vel_script)
+                _check_pending_navigation(generation, scene_id)
+                auto_track_result = await _ensure_auto_track_enabled_for_navigation(task)
+                async with scene_publish_lock:
+                    _check_pending_navigation(generation, scene_id)
+                    _ensure_localization_ready_for_navigation()
+                    # Only the accepted task may replace the file read on /nav_task_start.
+                    runtime_result = write_nav_task_runtime(runtime_task)
+                    _request_navigation_control()
+                    try:
+                        nav_start_result = bridge.publish_navigation_start(True)
+                        task_start_result = bridge.publish_navigation_task_start(True)
+                    except RuntimeError:
+                        try:
+                            bridge.publish_navigation_start(False)
+                        except RuntimeError:
+                            pass
+                        _release_navigation_control()
+                        await asyncio.to_thread(stop_cmd_vel_script)
+                        raise
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except KeyError as exc:
@@ -353,6 +387,7 @@ async def nav_stop_task(
 
     try:
         task = get_nav_task(task_id)
+        _stop_pending_navigation()
         _cancel_pending_auto_track_resume("nav_task_stop")
         if _task_has_auto_track_control(task):
             await _apply_auto_track_workflow_control(False)
@@ -362,8 +397,8 @@ async def nav_stop_task(
             task_stop_result = None
         nav_start_stop_result = bridge.publish_navigation_start(False)
         ros_stop_result = bridge.publish_navigation_stop()
-        cmd_vel_stop_result = stop_cmd_vel_script()
         _release_navigation_control()
+        cmd_vel_stop_result = await asyncio.to_thread(stop_cmd_vel_script)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except NavTaskError as exc:
@@ -455,43 +490,45 @@ async def nav_set_localization_pose(
         raise HTTPException(status_code=503, detail="ROS2 导航桥未初始化")
 
     def save_and_publish_pose():
-        with _localization_pose_lock:
-            reset_localization_tracking("已发送重定位请求，等待 TF 恢复")
-            pose = save_localization_pose(body.model_dump())
-            lidar_x, lidar_y, lidar_z = base_pose_to_lidar_initial_position(
-                x=pose["x"],
-                y=pose["y"],
-                z=pose["z"],
-                roll=pose["roll"],
-                pitch=pose["pitch"],
-                yaw=pose["yaw"],
-            )
-            from ...services_nav_diagnostics import diagnostics
-            from ...services_nav_localization import _restart_log_path
-            diagnostics.begin(_restart_log_path(), body.map_id)
-            initial_pose_result = bridge.publish_initial_pose(
-                x=lidar_x,
-                y=lidar_y,
-                z=lidar_z,
-                roll=pose["roll"],
-                pitch=pose["pitch"],
-                yaw=pose["yaw"],
-                frame_id=pose["frame_id"],
-            )
-            message = "[接收层] 已发布初始位姿，等待定位节点接收；实时进度见定位诊断"
+        pose = save_localization_pose(body.model_dump())
+        lidar_x, lidar_y, lidar_z = base_pose_to_lidar_initial_position(
+            x=pose["x"],
+            y=pose["y"],
+            z=pose["z"],
+            roll=pose["roll"],
+            pitch=pose["pitch"],
+            yaw=pose["yaw"],
+        )
+        from ...services_nav_diagnostics import diagnostics
+        from ...services_nav_localization import _restart_log_path
+        diagnostics.begin(_restart_log_path(), body.map_id)
+        initial_pose_result = bridge.publish_initial_pose(
+            x=lidar_x,
+            y=lidar_y,
+            z=lidar_z,
+            roll=pose["roll"],
+            pitch=pose["pitch"],
+            yaw=pose["yaw"],
+            frame_id=pose["frame_id"],
+        )
+        message = "[接收层] 已发布初始位姿，等待定位节点接收；实时进度见定位诊断"
 
-            update_localization_status(
-                {
-                    "status": "initializing",
-                    "frame_id": pose["frame_id"],
-                    "source": initial_pose_result["topic"],
-                    "message": message,
-                }
-            )
-            return pose
+        update_localization_status(
+            {
+                "status": "initializing",
+                "frame_id": pose["frame_id"],
+                "source": initial_pose_result["topic"],
+                "message": message,
+            }
+        )
+        return pose
 
     try:
-        pose = await asyncio.to_thread(save_and_publish_pose)
+        async with scene_publish_lock:
+            # The awaiting_initialpose marker already identifies the loaded map.
+            _ensure_navigation_scene(body.map_id)
+            reset_localization_tracking("已发送重定位请求，等待 TF 恢复")
+            pose = await asyncio.to_thread(save_and_publish_pose)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail=f"场景不存在或缺少 ground.pcd: {body.map_id}")
     except (PcdMapError, ValueError) as exc:
@@ -515,25 +552,40 @@ async def nav_set_localization_pose(
 async def nav_restart_localization(
     user: AuthUserInternal = Depends(require_operator),
     db=Depends(get_db),
+    scene_id: str | None = None,
 ):
-    from ...services_nav_localization import restart_navigation_localization
+    from ...services_nav_localization import load_current_scene, restart_navigation_localization
     from ...services_nav_state import reset_localization_tracking, set_navigation_idle
     from ...services_nav_task_runtime import clear_nav_task_runtime
     from ...services_radar_health import check_livox_network_preflight
 
+    previous_stop = _last_stop_generation
     try:
         # 先做无副作用的物理链路检查。雷达未连接时不能先清任务、解除急停
         # 或重置定位状态，否则一次失败的重启请求会破坏当前运行状态。
         radar_preflight = await asyncio.to_thread(check_livox_network_preflight)
         if not radar_preflight.get("ok"):
             raise RuntimeError(str(radar_preflight.get("message") or "雷达连接异常"))
-        _cancel_pending_auto_track_resume("nav_localization_restart")
-        cmd_vel_estop = _clear_e_stop_for_localization_restart()
-        _release_navigation_control()
-        clear_nav_task_runtime()
-        set_navigation_idle("导航定位已重启，等待新目标")
-        reset_localization_tracking("正在重启导航定位，等待 initialpose")
-        result = await asyncio.to_thread(restart_navigation_localization)
+        # Finish any queued selection before taking the restart snapshot.
+        # Do not hold the scene lock while the ROS processes start.
+        async with scene_publish_lock:
+            if previous_stop != _last_stop_generation:
+                raise HTTPException(status_code=409, detail="已收到停止指令，取消本次定位重启")
+            scene = load_current_scene(strict=False)
+            if scene_id is not None and scene_id != scene["scene_id"]:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"页面场景 {scene_id} 与当前场景 {scene['scene_id']} 不一致，请重新选择地图",
+                )
+            _cancel_pending_auto_track_resume("nav_localization_restart")
+            cmd_vel_estop = _clear_e_stop_for_localization_restart()
+            _release_navigation_control()
+            clear_nav_task_runtime()
+            set_navigation_idle("导航定位已重启，等待新目标")
+            reset_localization_tracking("正在重启导航定位，等待 initialpose")
+        result = await asyncio.to_thread(restart_navigation_localization, scene)
+    except HTTPException:
+        raise
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except RuntimeError as exc:
@@ -574,6 +626,7 @@ async def nav_stop_localization(
     )
     from ...services_nav_task_runtime import clear_nav_task_runtime
 
+    _stop_pending_navigation()
     _cancel_pending_auto_track_resume("nav_localization_stop")
     cmd_vel_estop = set_cmd_vel_estop(True, "nav_localization_stop")
     nav_stop_result: dict[str, object] | None = None
@@ -753,6 +806,7 @@ async def _nav_set_mapping_enabled_locked(
             if not radar_health["ok"]:
                 raise MappingError(f"建图未启动：{radar_health['message']}")
 
+            _stop_pending_navigation()
             _cancel_pending_auto_track_resume("nav_mapping_start")
             _release_navigation_control()
             result = await asyncio.to_thread(mapping_service.start, body.scene_name)
@@ -897,58 +951,38 @@ async def nav_go_to_waypoint(
     except PcdMapError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    target_key = (map_id, waypoint_id)
-    request_generation: int | None = None
-
+    _ensure_navigation_scene(map_id, allow_starting=True)
+    _ensure_localization_ready_for_navigation()
+    request_generation = advance_navigation_generation()
+    _go_to_waypoint_inflight[request_generation] = (map_id, waypoint_id)
     try:
         try:
-            _ensure_localization_ready_for_navigation()
-            _ensure_navigation_runtime_ready()
-            # A single-point GoTo is an explicit user intervention.  Cancel
-            # any delayed auto-track resume before publishing the replacement
-            # goal, otherwise that stale callback can later publish
-            # /nav_start=true and revive the previous inspection task.
-            _cancel_pending_auto_track_resume("nav_go_to")
-            try:
-                stop_task_result = bridge.publish_navigation_task_start(False)
-            except RuntimeError:
-                stop_task_result = None
+            await _ensure_navigation_runtime_ready()
+            async with _navigation_start_lock:
+                _check_pending_navigation(request_generation, map_id)
+                # Cancel the old inspection task only once the replacement is valid.
+                _cancel_pending_auto_track_resume("nav_go_to")
+                try:
+                    stop_task_result = bridge.publish_navigation_task_start(False)
+                except RuntimeError:
+                    stop_task_result = None
 
-            # Claim the latest generation only after all synchronous readiness
-            # checks pass.  A newer request may then supersede this one while
-            # B2 motion mode is being prepared.
-            request_generation = _claim_latest_go_to_request(target_key)
-
-            # B2 mode preparation and goal publication remain serialized, but
-            # an outdated waiter is discarded before it can publish.  This
-            # makes rapid target switching latest-wins instead of FIFO.
-            async with _go_to_waypoint_lock:
                 control_service = get_control_service()
                 if control_service is None:
                     raise RuntimeError("控制服务未就绪")
                 motion_prepare_result = await control_service.prepare_navigation_motion()
-                _ensure_latest_go_to_request(request_generation, target_key)
-                from ...services_nav_localization_process import resume_navigation_soft_stop
-                resumed_soft_stop = resume_navigation_soft_stop()
-                if resumed_soft_stop:
-                    bridge.arm_soft_stop_resume()
+                _check_pending_navigation(request_generation, map_id)
                 try:
-                    cmd_vel_result = start_cmd_vel_script()
-                    _request_navigation_control()
-                    goal_result = await asyncio.to_thread(
-                        bridge.publish_goal_xyz_yaw,
-                        waypoint,
-                    )
+                    with _resume_for_launch(bridge):
+                        cmd_vel_result = await asyncio.to_thread(start_cmd_vel_script)
+                        async with scene_publish_lock:
+                            _check_pending_navigation(request_generation, map_id)
+                            _ensure_localization_ready_for_navigation()
+                            _request_navigation_control()
+                            goal_result = await asyncio.to_thread(bridge.publish_goal_xyz_yaw, waypoint)
                 except (RuntimeError, ValueError):
-                    if resumed_soft_stop:
-                        from ...services_nav_localization import set_cmd_vel_estop
-                        set_cmd_vel_estop(True, "nav_e_stop")
-                        try:
-                            bridge.publish_navigation_stop()
-                        except RuntimeError:
-                            pass
-                    stop_cmd_vel_script()
                     _release_navigation_control()
+                    await asyncio.to_thread(stop_cmd_vel_script)
                     raise
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc))
@@ -981,8 +1015,7 @@ async def nav_go_to_waypoint(
             "message": "新单点目标已替换旧目标，正在规划路径",
         }
     finally:
-        if request_generation is not None:
-            _go_to_waypoint_inflight.pop(request_generation, None)
+        _go_to_waypoint_inflight.pop(request_generation, None)
 
 
 @router.post("/e-stop")
@@ -996,8 +1029,7 @@ async def nav_emergency_stop(
     control_service = get_control_service()
 
     try:
-        global _go_to_waypoint_latest_generation
-        _go_to_waypoint_latest_generation += 1
+        _stop_pending_navigation()
         _cancel_pending_auto_track_resume("nav_e_stop")
         cmd_vel_estop_result = set_cmd_vel_estop(True, "nav_e_stop")
         cmd_vel_zero_result = None

@@ -10,6 +10,7 @@ from .config import settings
 
 
 _lock = threading.RLock()
+_navigation_generation = 0
 _latest_robot_pose: dict[str, Any] | None = None
 _pose_history = deque(maxlen=240)
 _latest_global_path: dict[str, Any] | None = None
@@ -134,7 +135,22 @@ def clear_execution_path() -> None:
         _latest_execution_path = None
 
 
+def advance_navigation_generation() -> int:
+    """A new command, stop or localization reset supersedes any pending launch."""
+    global _navigation_generation
+    with _lock:
+        _navigation_generation += 1
+        return _navigation_generation
+
+
+def is_current_navigation_generation(generation: int) -> bool:
+    with _lock:
+        return generation == _navigation_generation
+
+
 def reset_localization_tracking(message: str = "等待重定位数据") -> dict[str, Any]:
+    # Switching back to the same map must not revive an old goal or task.
+    advance_navigation_generation()
     clear_robot_pose()
     clear_global_path()
     return update_localization_status(
